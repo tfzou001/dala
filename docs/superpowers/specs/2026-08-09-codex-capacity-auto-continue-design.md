@@ -12,8 +12,11 @@ When a running Codex CLI prints the exact capacity error
 - Match terminal output after ANSI control sequences have been removed, including
   matches split across adjacent output chunks.
 - Send through the existing serialized terminal input queue.
-- Send a `continue` for every complete capacity-error message observed, without
-  requiring another user input first.
+- Send one `continue` for the first capacity-error display without requiring
+  another user input first.
+- Enforce a three-second minimum interval between automatic sends. If another
+  capacity error is observed during that interval, keep one delayed send for
+  the interval boundary and coalesce all further duplicates into it.
 - Do not add settings or UI in this change.
 
 ## Design
@@ -24,16 +27,22 @@ and a suffix long enough to match across output boundaries.
 
 Each emitted output chunk is filtered once for this detector. If the foreground
 process classifies as `codex` and the combined suffix contains the exact error,
-the server appends the bracketed-paste frames for `continue` plus Enter to its
-input queue. The queue API is reused internally so this input cannot interleave
-with user or MCP rich-input frames.
+the server treats it as a capacity-error display. The first display appends the
+bracketed-paste frames for `continue` plus Enter to its input queue. The queue
+API is reused internally so this input cannot interleave with user or MCP
+rich-input frames.
 
-Every complete match triggers a new queued `continue`, including repeated
-capacity responses caused by the automatic input. A new user input still clears
-any partial match suffix so it cannot combine with stale output.
+The server records the monotonic time of each automatic send. A later display
+before three seconds have elapsed does not enqueue immediately; it arms one
+delayed automatic job for the interval boundary. Further raw matches while
+that job is pending are ignored. Once the delayed job is sent, the interval
+starts again, so TUI redraws can never turn into a burst of queued `continue`
+inputs. A new user input still clears any partial match suffix so it cannot
+combine with stale output.
 
 ## Testing
 
-Focused server tests cover an exact match, a chunk-boundary match, ANSI-decorated
-output, disabled/non-Codex behavior, repeated capacity output, and the queued
-Codex bracketed-paste framing.
+Focused detector and server tests cover an exact match, a chunk-boundary match,
+ANSI-decorated output, disabled/non-Codex behavior, immediate first-send
+queueing, a delayed single pending send after the three-second interval, and
+duplicate coalescing with the queued Codex bracketed-paste framing.
