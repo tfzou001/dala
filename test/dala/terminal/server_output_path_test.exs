@@ -9,6 +9,8 @@ defmodule Dala.Terminal.ServerOutputPathTest do
 
   use Dala.TerminalCase, async: false
 
+  alias Dala.Terminal.CodexCapacity
+
   # Frames as the holder would deliver them, so batching, seq bookkeeping and
   # retention all run exactly as in production.
   defp feed(pid, chunks) do
@@ -112,5 +114,30 @@ defmodule Dala.Terminal.ServerOutputPathTest do
 
     assert {:ok, %{reason: "output"}} =
              Server.wait(session.id, before_seq, events: ["output"], timeout: 500)
+  end
+
+  test "each capacity output queues an automatic Codex continue" do
+    session = create_session!()
+    pid = Server.whereis(session.id)
+    detector = CodexCapacity.new() |> CodexCapacity.set_enabled(true)
+
+    :sys.replace_state(pid, fn state ->
+      %{state | codex_capacity: detector, input_active: %{ref: make_ref(), frames: [{"hold", 0}]}}
+    end)
+
+    socket = :sys.get_state(pid).socket
+    error = CodexCapacity.error_message()
+    send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
+    Process.sleep(30)
+    send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
+
+    eventually("automatic continues are queued", fn ->
+      jobs = :queue.to_list(:sys.get_state(pid).input_jobs)
+
+      Enum.count(jobs, fn
+        {:auto_continue, [{"\e[200~continue\e[201~", 0}, {"\r", 0}]} -> true
+        _other -> false
+      end) == 2
+    end)
   end
 end

@@ -16,7 +16,7 @@ defmodule Dala.Terminal.Server do
 
   require Logger
 
-  alias Dala.Terminal.{Holder, Pacing}
+  alias Dala.Terminal.{CodexCapacity, Holder, Pacing}
 
   @cwd_poll_visible_ms 2_000
   @cwd_poll_hidden_ms 30_000
@@ -405,6 +405,7 @@ defmodule Dala.Terminal.Server do
           match_filter_state: :text,
           input_jobs: :queue.new(),
           input_active: nil,
+          codex_capacity: CodexCapacity.new(),
           # Monitored client channel pids -> their public client_ref.
           clients: %{},
           # Visible viewers need responsive cwd updates. Warm pooled viewers
@@ -522,6 +523,7 @@ defmodule Dala.Terminal.Server do
   end
 
   def handle_call({:send_sequence, frames}, from, state) do
+    state = begin_user_input(state)
     jobs = :queue.in({from, frames}, state.input_jobs)
     {:noreply, start_next_input_job(%{state | input_jobs: jobs})}
   end
@@ -608,6 +610,7 @@ defmodule Dala.Terminal.Server do
 
   @impl true
   def handle_cast({:input, data}, state) do
+    state = begin_user_input(state)
     _ = Holder.send_input(state.socket, data)
     {:noreply, state}
   end
@@ -1444,6 +1447,7 @@ defmodule Dala.Terminal.Server do
     }
     |> retain_recent_output(seq, data)
     |> wake_output_waiters(plain)
+    |> maybe_auto_continue(data)
   end
 
   # Plain text is needed ONLY to feed MCP substring waits. Extracting it from
@@ -1470,12 +1474,49 @@ defmodule Dala.Terminal.Server do
     Enum.any?(state.waiters, fn {_ref, waiter} -> is_binary(waiter.match) end)
   end
 
+  defp begin_user_input(state) do
+    app =
+      state.shell_pid
+      |> Dala.Terminal.Foreground.cmdline()
+      |> Dala.Terminal.AgentEvent.classify_app()
+
+    detector =
+      Map.get(state, :codex_capacity, CodexCapacity.new())
+      |> CodexCapacity.set_enabled(app == "codex")
+      |> CodexCapacity.reset()
+
+    Map.put(state, :codex_capacity, detector)
+  end
+
+  defp maybe_auto_continue(state, data) do
+    {detector, trigger?} =
+      state
+      |> Map.get(:codex_capacity, CodexCapacity.new())
+      |> CodexCapacity.observe(data)
+
+    state = Map.put(state, :codex_capacity, detector)
+
+    if trigger? do
+      {:ok, frames} = Dala.Terminal.Input.frames("codex", "continue", [], true)
+      jobs = :queue.in({:auto_continue, frames}, state.input_jobs)
+      start_next_input_job(%{state | input_jobs: jobs})
+    else
+      state
+    end
+  end
+
   defp start_next_input_job(%{input_active: active} = state) when not is_nil(active), do: state
 
   defp start_next_input_job(state) do
     case :queue.out(state.input_jobs) do
       {:empty, _queue} ->
         state
+
+      {{:value, {:auto_continue, frames}}, jobs} ->
+        state
+        |> Map.put(:input_jobs, jobs)
+        |> Map.put(:input_active, %{ref: make_ref(), frames: frames})
+        |> continue_input_job()
 
       {{:value, {from, frames}}, jobs} ->
         GenServer.reply(from, {:ok, state.seq})
