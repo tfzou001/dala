@@ -116,7 +116,7 @@ defmodule Dala.Terminal.ServerOutputPathTest do
              Server.wait(session.id, before_seq, events: ["output"], timeout: 500)
   end
 
-  test "each capacity output queues an automatic Codex continue" do
+  test "repeated capacity output coalesces into one automatic Codex continue" do
     session = create_session!()
     pid = Server.whereis(session.id)
     detector = CodexCapacity.new() |> CodexCapacity.set_enabled(true)
@@ -131,13 +131,63 @@ defmodule Dala.Terminal.ServerOutputPathTest do
     Process.sleep(30)
     send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
 
-    eventually("automatic continues are queued", fn ->
+    eventually("one automatic continue is queued", fn ->
       jobs = :queue.to_list(:sys.get_state(pid).input_jobs)
 
       Enum.count(jobs, fn
         {:auto_continue, [{"\e[200~continue\e[201~", 0}, {"\r", 0}]} -> true
         _other -> false
-      end) == 2
+      end) == 1
     end)
+
+    assert :sys.get_state(pid).codex_auto_continue_pending?
+  end
+
+  test "a capacity output during the three-second interval arms one delayed retry" do
+    session = create_session!()
+    pid = Server.whereis(session.id)
+    detector = CodexCapacity.new() |> CodexCapacity.set_enabled(true)
+    socket = :sys.get_state(pid).socket
+    error = CodexCapacity.error_message()
+
+    :sys.replace_state(pid, fn state -> %{state | codex_capacity: detector} end)
+    send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
+
+    eventually("the first automatic continue is sent", fn ->
+      is_integer(:sys.get_state(pid).codex_auto_continue_last_sent_at)
+    end)
+
+    :sys.replace_state(pid, fn state ->
+      %{state | input_active: %{ref: make_ref(), frames: [{"hold", 0}]}}
+    end)
+
+    send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
+
+    eventually("one delayed retry is armed", fn ->
+      state = :sys.get_state(pid)
+      state.codex_auto_continue_pending? and match?({_, _}, state.codex_auto_continue_timer)
+    end)
+
+    {ref, _timer} = :sys.get_state(pid).codex_auto_continue_timer
+    send(pid, {:codex_auto_continue_due, ref})
+
+    eventually("the delayed retry is queued once", fn ->
+      jobs = :queue.to_list(:sys.get_state(pid).input_jobs)
+
+      Enum.count(jobs, fn
+        {:auto_continue, [{"\e[200~continue\e[201~", 0}, {"\r", 0}]} -> true
+        _other -> false
+      end) == 1
+    end)
+
+    send(pid, {:tcp, socket, <<Holder.type_output()>> <> error})
+    Process.sleep(30)
+
+    jobs = :queue.to_list(:sys.get_state(pid).input_jobs)
+
+    assert Enum.count(jobs, fn
+             {:auto_continue, _frames} -> true
+             _other -> false
+           end) == 1
   end
 end

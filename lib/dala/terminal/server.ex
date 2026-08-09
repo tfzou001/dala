@@ -34,6 +34,7 @@ defmodule Dala.Terminal.Server do
   # MCP wraps this text in JSON and then in an MCP text content string, so a
   # 64 KiB UTF-8 payload keeps the final wire response bounded after escaping.
   @snapshot_max_bytes 64 * 1024
+  @codex_auto_continue_interval_ms 3_000
   # The holder applies the same hard limit. Refuse before writing so its reply
   # FIFO and this process's request FIFO can never diverge under overload.
   @max_pending_repaints 64
@@ -406,6 +407,11 @@ defmodule Dala.Terminal.Server do
           input_jobs: :queue.new(),
           input_active: nil,
           codex_capacity: CodexCapacity.new(),
+          # Automatic Codex retries are coalesced and rate-limited so TUI
+          # redraws cannot turn one visible error into a burst of input.
+          codex_auto_continue_pending?: false,
+          codex_auto_continue_timer: nil,
+          codex_auto_continue_last_sent_at: nil,
           # Monitored client channel pids -> their public client_ref.
           clients: %{},
           # Visible viewers need responsive cwd updates. Warm pooled viewers
@@ -822,6 +828,16 @@ defmodule Dala.Terminal.Server do
   end
 
   def handle_info({:input_frame, _stale_ref}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:codex_auto_continue_due, ref},
+        %{codex_auto_continue_timer: {ref, _timer}} = state
+      ) do
+    state = %{state | codex_auto_continue_timer: nil}
+    {:noreply, queue_auto_continue(state)}
+  end
+
+  def handle_info({:codex_auto_continue_due, _stale_ref}, state), do: {:noreply, state}
 
   def handle_info({:poll_cwd, ref}, %{cwd_poll_timer: {ref, _timer}} = state) do
     state = %{state | cwd_poll_timer: nil}
@@ -1496,13 +1512,42 @@ defmodule Dala.Terminal.Server do
 
     state = Map.put(state, :codex_capacity, detector)
 
-    if trigger? do
-      {:ok, frames} = Dala.Terminal.Input.frames("codex", "continue", [], true)
-      jobs = :queue.in({:auto_continue, frames}, state.input_jobs)
-      start_next_input_job(%{state | input_jobs: jobs})
-    else
-      state
+    if trigger?, do: request_auto_continue(state), else: state
+  end
+
+  defp request_auto_continue(%{codex_auto_continue_pending?: true} = state), do: state
+
+  defp request_auto_continue(state) do
+    now = System.monotonic_time(:millisecond)
+
+    case state.codex_auto_continue_last_sent_at do
+      nil ->
+        queue_auto_continue(state)
+
+      last_sent_at when now - last_sent_at >= @codex_auto_continue_interval_ms ->
+        queue_auto_continue(state)
+
+      last_sent_at ->
+        delay = @codex_auto_continue_interval_ms - (now - last_sent_at)
+        ref = make_ref()
+        timer = Process.send_after(self(), {:codex_auto_continue_due, ref}, delay)
+
+        %{
+          state
+          | codex_auto_continue_pending?: true,
+            codex_auto_continue_timer: {ref, timer}
+        }
     end
+  end
+
+  defp queue_auto_continue(state) do
+    {:ok, frames} = Dala.Terminal.Input.frames("codex", "continue", [], true)
+    jobs = :queue.in({:auto_continue, frames}, state.input_jobs)
+
+    state
+    |> Map.put(:input_jobs, jobs)
+    |> Map.put(:codex_auto_continue_pending?, true)
+    |> start_next_input_job()
   end
 
   defp start_next_input_job(%{input_active: active} = state) when not is_nil(active), do: state
@@ -1515,7 +1560,8 @@ defmodule Dala.Terminal.Server do
       {{:value, {:auto_continue, frames}}, jobs} ->
         state
         |> Map.put(:input_jobs, jobs)
-        |> Map.put(:input_active, %{ref: make_ref(), frames: frames})
+        |> Map.put(:input_active, %{ref: make_ref(), frames: frames, kind: :auto_continue})
+        |> Map.put(:codex_auto_continue_last_sent_at, System.monotonic_time(:millisecond))
         |> continue_input_job()
 
       {{:value, {from, frames}}, jobs} ->
@@ -1523,13 +1569,13 @@ defmodule Dala.Terminal.Server do
 
         state
         |> Map.put(:input_jobs, jobs)
-        |> Map.put(:input_active, %{ref: make_ref(), frames: frames})
+        |> Map.put(:input_active, %{ref: make_ref(), frames: frames, kind: :user})
         |> continue_input_job()
     end
   end
 
-  defp continue_input_job(%{input_active: %{frames: []}} = state) do
-    state |> Map.put(:input_active, nil) |> start_next_input_job()
+  defp continue_input_job(%{input_active: %{frames: []} = active} = state) do
+    finish_input_job(state, active)
   end
 
   defp continue_input_job(%{input_active: active} = state) do
@@ -1540,7 +1586,7 @@ defmodule Dala.Terminal.Server do
 
     cond do
       rest == [] ->
-        state |> Map.put(:input_active, nil) |> start_next_input_job()
+        finish_input_job(state, active)
 
       delay > 0 ->
         Process.send_after(self(), {:input_frame, active.ref}, delay)
@@ -1549,6 +1595,15 @@ defmodule Dala.Terminal.Server do
       true ->
         continue_input_job(state)
     end
+  end
+
+  defp finish_input_job(state, active) do
+    state =
+      if Map.get(active, :kind) == :auto_continue,
+        do: %{state | codex_auto_continue_pending?: false},
+        else: state
+
+    state |> Map.put(:input_active, nil) |> start_next_input_job()
   end
 
   defp register_waiter(state, from, after_seq, timeout, events, match, history) do
